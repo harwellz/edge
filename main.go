@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -177,6 +178,10 @@ func runEdge() error {
 			return fmt.Errorf("edge identity: %w", err)
 		}
 		relay = newRelayController(cfg.relayURL, cfg.go2rtcURL, identity, manager)
+		// Next to identity.json: same volume, same 0600, survives image rebuilds.
+		if relay.members, err = loadMembers(filepath.Join(filepath.Dir(cfg.identityFile), "members.json")); err != nil {
+			return fmt.Errorf("edge members: %w", err)
+		}
 		pairing = newPairingManager(identity)
 		startRelayLoop(relay)
 	}

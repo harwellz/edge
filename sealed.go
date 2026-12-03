@@ -30,7 +30,11 @@ type sealedEnvelope struct {
 }
 
 func (r *relayController) sealBytes(plain []byte) (string, error) {
-	sealed, err := r.encryptProxyBytes(plain)
+	return r.sealBytesFor("", plain)
+}
+
+func (r *relayController) sealBytesFor(memberID string, plain []byte) (string, error) {
+	sealed, err := r.encryptFor(memberID, plain)
 	if err != nil {
 		return "", err
 	}
@@ -38,17 +42,26 @@ func (r *relayController) sealBytes(plain []byte) (string, error) {
 }
 
 func (r *relayController) openBytes(encoded string) ([]byte, bool) {
-	raw, err := json.Marshal(encoded)
+	plain, _, ok := r.openBytesFrom(encoded)
+	return plain, ok
+}
+
+// openBytesFrom also names the sender: "" for the owner, else a member id.
+func (r *relayController) openBytesFrom(encoded string) ([]byte, string, bool) {
+	sealed, err := base64.RawStdEncoding.DecodeString(encoded)
 	if err != nil {
-		return nil, false
+		return nil, "", false
 	}
-	plain, err := r.decryptProxyPayload(raw)
-	return plain, err == nil
+	return r.openAny(sealed)
 }
 
 // sealSignal turns an app-bound signal payload into an edge/sealed envelope.
 func (r *relayController) sealSignal(payload json.RawMessage) (json.RawMessage, bool) {
-	value, err := r.sealBytes(payload)
+	return r.sealSignalFor("", payload)
+}
+
+func (r *relayController) sealSignalFor(memberID string, payload json.RawMessage) (json.RawMessage, bool) {
+	value, err := r.sealBytesFor(memberID, payload)
 	if err != nil {
 		return nil, false
 	}
@@ -59,42 +72,52 @@ func (r *relayController) sealSignal(payload json.RawMessage) (json.RawMessage, 
 // openSealedSignal accepts only edge/sealed envelopes whose plaintext is a
 // signal object with a type (never a proxy request).
 func (r *relayController) openSealedSignal(payload json.RawMessage) (json.RawMessage, bool) {
+	plain, _, ok := r.openSealedSignalFrom(payload)
+	return plain, ok
+}
+
+func (r *relayController) openSealedSignalFrom(payload json.RawMessage) (json.RawMessage, string, bool) {
 	var envelope sealedEnvelope
 	if json.Unmarshal(payload, &envelope) != nil || envelope.Type != sealedSignalType {
-		return nil, false
+		return nil, "", false
 	}
-	plain, ok := r.openBytes(envelope.Value)
+	plain, memberID, ok := r.openBytesFrom(envelope.Value)
 	if !ok {
-		return nil, false
+		return nil, "", false
 	}
 	var probe struct {
 		Type string `json:"type"`
 	}
 	if json.Unmarshal(plain, &probe) != nil || probe.Type == "" {
-		return nil, false
+		return nil, "", false
 	}
-	return plain, true
+	return plain, memberID, true
 }
 
 // validLANSeal checks `Authorization: EdgeSealed <seal("edge-lan-v1\n<unix>\n<METHOD>\n<URI>")>`.
 // The app never sends the ClientToken itself, so a foreign Wi-Fi host sitting
 // on the Edge's address learns nothing reusable.
 func (r *relayController) validLANSeal(encoded string, request *http.Request) bool {
-	plain, ok := r.openBytes(strings.TrimRight(strings.TrimSpace(encoded), "="))
+	_, ok := r.lanSealMember(encoded, request)
+	return ok
+}
+
+func (r *relayController) lanSealMember(encoded string, request *http.Request) (string, bool) {
+	plain, memberID, ok := r.openBytesFrom(strings.TrimRight(strings.TrimSpace(encoded), "="))
 	if !ok {
-		return false
+		return "", false
 	}
 	parts := strings.SplitN(string(plain), "\n", 4)
 	if len(parts) != 4 || parts[0] != lanSealContext || parts[2] != request.Method {
-		return false
+		return "", false
 	}
 	issued, err := strconv.ParseInt(parts[1], 10, 64)
 	if err != nil {
-		return false
+		return "", false
 	}
 	age := time.Since(time.Unix(issued, 0))
 	if age > lanSealWindow || age < -lanSealWindow {
-		return false
+		return "", false
 	}
-	return parts[3] == request.RequestURI || parts[3] == request.URL.RequestURI()
+	return memberID, parts[3] == request.RequestURI || parts[3] == request.URL.RequestURI()
 }

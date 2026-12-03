@@ -117,6 +117,8 @@ type relayController struct {
 	proxyCache    map[string]proxyCacheEntry
 	proxyFlights  map[string]*proxyCacheFlight
 	shares        shareStore
+	members       *memberStore      // nil in tests that only need the owner
+	routes        map[string]string // session/channel id -> member id ("" = owner)
 }
 
 type proxyCacheEntry struct {
@@ -307,6 +309,7 @@ func (r *relayController) connect(ctx context.Context) error {
 	}()
 	r.connected.Store(true)
 	log.Printf("edge relay connected; device=%s", r.identity.DeviceID[:8])
+	r.syncMembers()
 	pingDone := make(chan struct{})
 	defer close(pingDone)
 	go func() {
@@ -349,7 +352,7 @@ func (r *relayController) connect(ctx context.Context) error {
 		case "signal":
 			// Only the paired app holds the key: the RelayToken alone no longer
 			// opens a live view (sealed.go).
-			if plain, ok := r.openSealedSignal(message.Payload); ok {
+			if plain, memberID, ok := r.openSealedSignalFrom(message.Payload); ok && r.bind(message.SessionID, memberID) {
 				r.writeLocalSignal(message.SessionID, plain)
 			} else {
 				log.Printf("edge signal rejected: not sealed with the client key session=%s", message.SessionID)
@@ -415,9 +418,9 @@ func (r *relayController) openProxyV2(parent context.Context, channelID, request
 
 func (r *relayController) openProxyRequest(parent context.Context, channelID, id string, payload json.RawMessage, multiplexed bool) {
 	var input proxyRequest
-	plain, decryptErr := r.decryptProxyPayload(payload)
+	plain, memberID, opened := r.openProxyPayload(payload)
 	now := time.Now().Unix()
-	if id == "" || decryptErr != nil || json.Unmarshal(plain, &input) != nil ||
+	if id == "" || !opened || !r.bind(channelID, memberID) || json.Unmarshal(plain, &input) != nil ||
 		!validProxyPath(input.Path) || input.IssuedAt < now-60 || input.IssuedAt > now+60 {
 		r.sendProxyControlTo(channelID, id, multiplexed, map[string]any{"type": "error", "status": 400})
 		return
@@ -449,7 +452,10 @@ func (r *relayController) runProxy(ctx context.Context, id, method, path string,
 
 func (r *relayController) runProxyRequest(ctx context.Context, channelID, id, method, path string, headers map[string]string, body []byte, multiplexed bool) {
 	defer r.closeProxy(id)
-	if status, body, ok := r.edgeAPI(method, path); ok {
+	if !multiplexed {
+		defer r.unbind(id) // v1: the channel is this one request
+	}
+	if status, body, ok := r.edgeAPI(method, path, r.routeMember(channelID)); ok {
 		r.sendProxyControlTo(channelID, id, multiplexed, map[string]any{"type": "response", "status": status, "headers": map[string]string{
 			"Content-Type": "application/json", "Content-Length": strconv.Itoa(len(body)),
 		}})
@@ -646,6 +652,15 @@ func (r *relayController) decryptProxyPayload(raw json.RawMessage) ([]byte, erro
 	return aead.Open(nil, sealed[:aead.NonceSize()], sealed[aead.NonceSize():], nil)
 }
 
+// openProxyPayload opens a proxy request sealed by the owner or any member.
+func (r *relayController) openProxyPayload(raw json.RawMessage) ([]byte, string, bool) {
+	var encoded string
+	if json.Unmarshal(raw, &encoded) != nil {
+		return nil, "", false
+	}
+	return r.openBytesFrom(encoded)
+}
+
 func (r *relayController) encryptProxyBytes(plain []byte) ([]byte, error) {
 	aead := r.proxyCipher
 	if aead == nil {
@@ -673,7 +688,7 @@ func (r *relayController) sendProxyControlTo(channelID, requestID string, multip
 		}
 	}
 	plain, _ := json.Marshal(value)
-	sealed, err := r.encryptProxyBytes(plain)
+	sealed, err := r.encryptFor(r.routeMember(channelID), plain)
 	if err != nil {
 		return
 	}
@@ -699,7 +714,7 @@ func (r *relayController) sendProxyBinaryTo(channelID, requestID string, multipl
 		copy(plain, requestID)
 		copy(plain[36:], payload)
 	}
-	sealed, err := r.encryptProxyBytes(plain)
+	sealed, err := r.encryptFor(r.routeMember(channelID), plain)
 	if err != nil {
 		return false
 	}
@@ -727,6 +742,7 @@ func (r *relayController) closeProxy(id string) {
 
 func (r *relayController) closeProxyChannel(channelID string) {
 	r.mu.Lock()
+	delete(r.routes, channelID)
 	var cancels []context.CancelFunc
 	for requestID, candidate := range r.proxyChannels {
 		if candidate == channelID {
@@ -842,21 +858,27 @@ func privateRemoteAddress(address string) bool {
 }
 
 func (r *relayController) authorizeLocalClient(request *http.Request) bool {
+	_, ok := r.localClient(request)
+	return ok
+}
+
+// localClient authorizes a LAN request and names its sender ("" = owner).
+func (r *relayController) localClient(request *http.Request) (string, bool) {
 	const prefix = "Bearer "
 	const sealedPrefix = "EdgeSealed "
 	authorization := request.Header.Get("Authorization")
 	if !privateRemoteAddress(request.RemoteAddr) {
-		return false
+		return "", false
 	}
 	if strings.HasPrefix(authorization, sealedPrefix) {
-		return r.validLANSeal(strings.TrimPrefix(authorization, sealedPrefix), request)
+		return r.lanSealMember(strings.TrimPrefix(authorization, sealedPrefix), request)
 	}
-	// Bearer stays for older clients; the iOS app sends EdgeSealed only.
+	// Bearer stays for older owner clients; the iOS app sends EdgeSealed only.
 	if !strings.HasPrefix(authorization, prefix) {
-		return false
+		return "", false
 	}
 	provided := strings.TrimSpace(strings.TrimPrefix(authorization, prefix))
-	return len(provided) == len(r.identity.ClientToken) &&
+	return "", len(provided) == len(r.identity.ClientToken) &&
 		subtle.ConstantTimeCompare([]byte(provided), []byte(r.identity.ClientToken)) == 1
 }
 
@@ -1167,7 +1189,7 @@ func isPrintableASCII(value string, minimum, maximum int) bool {
 func (r *relayController) send(message relayEnvelope) {
 	// Untyped envelopes are session signals the relay unwraps for the app.
 	if message.Type == "" && message.SessionID != "" {
-		sealed, ok := r.sealSignal(message.Payload)
+		sealed, ok := r.sealSignalFor(r.routeMember(message.SessionID), message.Payload)
 		if !ok {
 			return
 		}
@@ -1197,6 +1219,7 @@ func (r *relayController) closeSession(id string) {
 	r.mu.Lock()
 	session := r.sessions[id]
 	delete(r.sessions, id)
+	delete(r.routes, id)
 	r.mu.Unlock()
 	if session != nil {
 		session.cancel()
@@ -1223,6 +1246,7 @@ func (r *relayController) closeSessions() {
 	r.sessions = make(map[string]*relayMediaSession)
 	r.proxies = make(map[string]context.CancelFunc)
 	r.proxyChannels = make(map[string]string)
+	r.routes = make(map[string]string)
 	r.conn = nil
 	r.mu.Unlock()
 	for _, cancel := range proxies {

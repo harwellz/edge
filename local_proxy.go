@@ -15,12 +15,13 @@ const localProxyMaxBody = 256 * 1024
 var localProxyHeaders = []string{"Accept", "Content-Type", "Range", "If-None-Match", "If-Modified-Since"}
 
 func (r *relayController) serveLocalProxy(w http.ResponseWriter, request *http.Request) {
-	if !r.authorizeLocalClient(request) {
+	memberID, authorized := r.localClient(request)
+	if !authorized {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
 	target := request.URL.RequestURI()
-	if status, body, ok := r.edgeAPI(request.Method, target); ok {
+	if status, body, ok := r.edgeAPI(request.Method, target, memberID); ok {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(status)
