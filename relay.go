@@ -20,6 +20,7 @@ import (
 	"os"
 	pathpkg "path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -115,6 +116,7 @@ type relayController struct {
 	proxyChannels map[string]string
 	proxyCache    map[string]proxyCacheEntry
 	proxyFlights  map[string]*proxyCacheFlight
+	shares        shareStore
 }
 
 type proxyCacheEntry struct {
@@ -352,6 +354,8 @@ func (r *relayController) connect(ctx context.Context) error {
 			} else {
 				log.Printf("edge signal rejected: not sealed with the client key session=%s", message.SessionID)
 			}
+		case shareClaimType:
+			r.answerShareClaim(message.SessionID, message.Payload)
 		case "proxy/open":
 			if message.Protocol == 2 {
 				r.send(relayEnvelope{Type: "proxy/message", SessionID: message.SessionID, Payload: json.RawMessage(`{"type":"proxy/ready","protocol":2}`)})
@@ -445,6 +449,14 @@ func (r *relayController) runProxy(ctx context.Context, id, method, path string,
 
 func (r *relayController) runProxyRequest(ctx context.Context, channelID, id, method, path string, headers map[string]string, body []byte, multiplexed bool) {
 	defer r.closeProxy(id)
+	if status, body, ok := r.edgeAPI(method, path); ok {
+		r.sendProxyControlTo(channelID, id, multiplexed, map[string]any{"type": "response", "status": status, "headers": map[string]string{
+			"Content-Type": "application/json", "Content-Length": strconv.Itoa(len(body)),
+		}})
+		r.sendProxyBinaryTo(channelID, id, multiplexed, body)
+		r.sendProxyControlTo(channelID, id, multiplexed, map[string]any{"type": "end"})
+		return
+	}
 	if r.runCachedProxy(ctx, channelID, id, method, path, headers, multiplexed) {
 		return
 	}
