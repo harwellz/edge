@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"io"
 	"net/http"
 )
@@ -10,8 +9,6 @@ import (
 // on the Frigate host's loopback and the app has no Frigate credential (edge
 // keeps the JWT). This mirrors the relay proxy for LAN, with the same allowlist
 // and the same client token the app already uses for LAN live view (issue #9).
-const localProxyMaxBody = 256 * 1024
-
 var localProxyHeaders = []string{"Accept", "Content-Type", "Range", "If-None-Match", "If-Modified-Since"}
 
 func (r *relayController) serveLocalProxy(w http.ResponseWriter, request *http.Request) {
@@ -32,13 +29,13 @@ func (r *relayController) serveLocalProxy(w http.ResponseWriter, request *http.R
 		http.NotFound(w, request)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(request.Body, localProxyMaxBody+1))
-	if err != nil || len(body) > localProxyMaxBody {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request too large"})
+	// Read-only, like the relay proxy: port 5000 trusts every caller.
+	if request.Method != http.MethodGet && request.Method != http.MethodHead {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
 	upstream, err := http.NewRequestWithContext(
-		request.Context(), request.Method, r.manager.cfg.frigateURL+target, bytes.NewReader(body))
+		request.Context(), request.Method, r.manager.cfg.frigateURL+target, nil)
 	if err != nil {
 		http.Error(w, "bad proxy target", http.StatusBadRequest)
 		return

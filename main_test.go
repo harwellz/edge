@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -231,6 +232,49 @@ func TestRemoteProxyStreamsFrigateResponse(t *testing.T) {
 	}
 }
 
+func TestRemoteProxyRejectsWrites(t *testing.T) {
+	frigate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		t.Errorf("write reached Frigate: %s %s", request.Method, request.URL.Path)
+	}))
+	defer frigate.Close()
+	client, server, closePair := websocketPair(t)
+	defer closePair()
+	identity := deriveIdentity("proxy-write-root")
+	r := newRelayController("", "", identity, &streamManager{
+		cfg: config{frigateURL: frigate.URL}, client: frigate.Client(),
+	})
+	r.conn = server
+	plain, _ := json.Marshal(map[string]any{
+		"method": "PUT", "path": "/api/config/set", "issuedAt": time.Now().Unix(),
+	})
+	sealed, err := encryptProxyBytes(identity.ClientToken, plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := json.Marshal(base64.RawStdEncoding.EncodeToString(sealed))
+	id := "12345678-1234-1234-1234-123456789012"
+	go r.openProxy(context.Background(), id, payload)
+	_, raw, err := client.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope relayEnvelope
+	if json.Unmarshal(raw, &envelope) != nil {
+		t.Fatal("invalid envelope")
+	}
+	reply, err := decryptProxyPayload(identity.ClientToken, envelope.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var control struct {
+		Type   string `json:"type"`
+		Status int    `json:"status"`
+	}
+	if json.Unmarshal(reply, &control) != nil || control.Type != "error" || control.Status != http.StatusMethodNotAllowed {
+		t.Fatalf("PUT: got %s, want error 405", reply)
+	}
+}
+
 func TestMultiplexedProxyReusesMetadataCache(t *testing.T) {
 	var requests atomic.Int32
 	frigate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
@@ -401,6 +445,9 @@ func TestIdentityPersistsWithPrivatePermissions(t *testing.T) {
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no Unix file permissions")
 	}
 	if info.Mode().Perm() != 0600 {
 		t.Fatalf("identity permissions = %o, want 600", info.Mode().Perm())

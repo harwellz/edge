@@ -384,7 +384,6 @@ type proxyRequest struct {
 	Method   string            `json:"method"`
 	Path     string            `json:"path"`
 	Headers  map[string]string `json:"headers"`
-	Body     string            `json:"body,omitempty"`
 	IssuedAt int64             `json:"issuedAt"`
 }
 
@@ -426,13 +425,10 @@ func (r *relayController) openProxyRequest(parent context.Context, channelID, id
 		return
 	}
 	method := strings.ToUpper(input.Method)
-	if method != http.MethodGet && method != http.MethodHead && method != http.MethodPost && method != http.MethodPut && method != http.MethodDelete {
+	// Read-only: port 5000 trusts every caller, so a write here (DELETE an event,
+	// PUT /api/config/set) would give any member admin on Frigate. The app only GETs.
+	if method != http.MethodGet && method != http.MethodHead {
 		r.sendProxyControlTo(channelID, id, multiplexed, map[string]any{"type": "error", "status": 405})
-		return
-	}
-	body, err := base64.RawStdEncoding.DecodeString(input.Body)
-	if err != nil || len(body) > 256*1024 {
-		r.sendProxyControlTo(channelID, id, multiplexed, map[string]any{"type": "error", "status": 413})
 		return
 	}
 	r.closeProxy(id)
@@ -443,7 +439,7 @@ func (r *relayController) openProxyRequest(parent context.Context, channelID, id
 		r.proxyChannels[id] = channelID
 	}
 	r.mu.Unlock()
-	go r.runProxyRequest(ctx, channelID, id, method, input.Path, input.Headers, body, multiplexed)
+	go r.runProxyRequest(ctx, channelID, id, method, input.Path, input.Headers, nil, multiplexed)
 }
 
 func (r *relayController) runProxy(ctx context.Context, id, method, path string, headers map[string]string, body []byte) {
