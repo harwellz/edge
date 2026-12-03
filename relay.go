@@ -345,7 +345,13 @@ func (r *relayController) connect(ctx context.Context) error {
 		case "session/close":
 			r.closeSession(message.SessionID)
 		case "signal":
-			r.writeLocalSignal(message.SessionID, message.Payload)
+			// Only the paired app holds the key: the RelayToken alone no longer
+			// opens a live view (sealed.go).
+			if plain, ok := r.openSealedSignal(message.Payload); ok {
+				r.writeLocalSignal(message.SessionID, plain)
+			} else {
+				log.Printf("edge signal rejected: not sealed with the client key session=%s", message.SessionID)
+			}
 		case "proxy/open":
 			if message.Protocol == 2 {
 				r.send(relayEnvelope{Type: "proxy/message", SessionID: message.SessionID, Payload: json.RawMessage(`{"type":"proxy/ready","protocol":2}`)})
@@ -825,8 +831,16 @@ func privateRemoteAddress(address string) bool {
 
 func (r *relayController) authorizeLocalClient(request *http.Request) bool {
 	const prefix = "Bearer "
+	const sealedPrefix = "EdgeSealed "
 	authorization := request.Header.Get("Authorization")
-	if !strings.HasPrefix(authorization, prefix) || !privateRemoteAddress(request.RemoteAddr) {
+	if !privateRemoteAddress(request.RemoteAddr) {
+		return false
+	}
+	if strings.HasPrefix(authorization, sealedPrefix) {
+		return r.validLANSeal(strings.TrimPrefix(authorization, sealedPrefix), request)
+	}
+	// Bearer stays for older clients; the iOS app sends EdgeSealed only.
+	if !strings.HasPrefix(authorization, prefix) {
 		return false
 	}
 	provided := strings.TrimSpace(strings.TrimPrefix(authorization, prefix))
@@ -1139,6 +1153,14 @@ func isPrintableASCII(value string, minimum, maximum int) bool {
 }
 
 func (r *relayController) send(message relayEnvelope) {
+	// Untyped envelopes are session signals the relay unwraps for the app.
+	if message.Type == "" && message.SessionID != "" {
+		sealed, ok := r.sealSignal(message.Payload)
+		if !ok {
+			return
+		}
+		message.Payload = sealed
+	}
 	payload, err := json.Marshal(message)
 	if err != nil {
 		return
