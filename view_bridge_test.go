@@ -1,11 +1,42 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
+	"github.com/pion/webrtc/v4"
 )
+
+// The peer exists before the client offer is applied; a candidate arriving in
+// that gap was handed to pion, rejected, and lost.
+func TestCandidatesWaitUntilOfferIsApplied(t *testing.T) {
+	peer, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	signal := []byte(`{"type":"webrtc/candidate","value":"candidate:1 1 udp 1 127.0.0.1 9 typ host"}`)
+
+	view := newViewBridge(context.Background(), "", "", nil, viewBridgeOffer{}, func(json.RawMessage) {})
+	view.remote = peer
+	view.addClientSignal(signal)
+	talk := newTalkBridge(context.Background(), "", "", talkBridgeOffer{}, func(json.RawMessage) {})
+	talk.remote = peer
+	talk.addClientSignal(signal)
+	if len(view.pendingCandidates) != 1 || len(talk.pendingCandidates) != 1 {
+		t.Fatalf("candidates before the offer were dropped: view=%d talk=%d",
+			len(view.pendingCandidates), len(talk.pendingCandidates))
+	}
+	if got := view.takePendingCandidates(); len(got) != 1 || len(view.pendingCandidates) != 0 {
+		t.Fatalf("view pending not handed over: %d", len(got))
+	}
+	if got := talk.takePendingCandidates(); len(got) != 1 || len(talk.pendingCandidates) != 0 {
+		t.Fatalf("talk pending not handed over: %d", len(got))
+	}
+}
 
 func TestH264BootstrapPayloadEndsWithMarker(t *testing.T) {
 	payloader := &codecs.H264Payloader{}

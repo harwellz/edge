@@ -138,6 +138,7 @@ type viewBridge struct {
 	video                 *webrtc.TrackLocalStaticRTP
 	audio                 *webrtc.TrackLocalStaticRTP
 	pendingCandidates     []webrtc.ICECandidateInit
+	remoteDescribed       bool // offer applied: candidates may go straight to remote
 	closeOnce             sync.Once
 	packetsForwarded      atomic.Uint64
 	videoPacketsForwarded atomic.Uint64
@@ -423,8 +424,6 @@ func (b *viewBridge) connectRemote(
 	}
 	b.mu.Lock()
 	b.remote = peer
-	pending := b.pendingCandidates
-	b.pendingCandidates = nil
 	b.mu.Unlock()
 
 	videoSender, err := peerAddTrack(peer, video)
@@ -462,7 +461,7 @@ func (b *viewBridge) connectRemote(
 	if err := peerSetRemoteDescription(peer, webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: b.offer.SDP}); err != nil {
 		return nil, err
 	}
-	for _, candidate := range pending {
+	for _, candidate := range b.takePendingCandidates() {
 		_ = peer.AddICECandidate(candidate)
 	}
 	answer, err := peerCreateAnswer(peer, nil)
@@ -894,15 +893,27 @@ func (b *viewBridge) addClientSignal(payload []byte) {
 		return
 	}
 	candidate := webrtc.ICECandidateInit{Candidate: strings.TrimPrefix(value, "a=")}
+	// Until the offer is applied pion rejects candidates, so they wait here.
 	b.mu.Lock()
 	peer := b.remote
-	if peer == nil {
+	if !b.remoteDescribed {
 		b.pendingCandidates = append(b.pendingCandidates, candidate)
+		peer = nil
 	}
 	b.mu.Unlock()
 	if peer != nil {
 		_ = peer.AddICECandidate(candidate)
 	}
+}
+
+// takePendingCandidates marks the offer applied and hands back what waited.
+func (b *viewBridge) takePendingCandidates() []webrtc.ICECandidateInit {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.remoteDescribed = true
+	pending := b.pendingCandidates
+	b.pendingCandidates = nil
+	return pending
 }
 
 func (b *viewBridge) close() {

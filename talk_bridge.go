@@ -41,6 +41,7 @@ type talkBridge struct {
 	local             *webrtc.PeerConnection
 	localSocket       *websocket.Conn
 	pendingCandidates []webrtc.ICECandidateInit
+	remoteDescribed   bool // offer applied: candidates may go straight to remote
 	closeOnce         sync.Once
 	packetsForwarded  atomic.Uint64
 	bytesForwarded    atomic.Uint64
@@ -263,8 +264,6 @@ func (b *talkBridge) connectRemote(ctx context.Context, localTrack *webrtc.Track
 	}
 	b.mu.Lock()
 	b.remote = peer
-	pending := b.pendingCandidates
-	b.pendingCandidates = nil
 	b.mu.Unlock()
 
 	trackStarted := make(chan struct{}, 1)
@@ -295,7 +294,7 @@ func (b *talkBridge) connectRemote(ctx context.Context, localTrack *webrtc.Track
 	if err := peerSetRemoteDescription(peer, webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: b.offer.SDP}); err != nil {
 		return err
 	}
-	for _, candidate := range pending {
+	for _, candidate := range b.takePendingCandidates() {
 		_ = peer.AddICECandidate(candidate)
 	}
 	answer, err := peerCreateAnswer(peer, nil)
@@ -357,15 +356,27 @@ func (b *talkBridge) addClientSignal(payload []byte) {
 		return
 	}
 	candidate := webrtc.ICECandidateInit{Candidate: strings.TrimPrefix(value, "a=")}
+	// Until the offer is applied pion rejects candidates, so they wait here.
 	b.mu.Lock()
 	peer := b.remote
-	if peer == nil {
+	if !b.remoteDescribed {
 		b.pendingCandidates = append(b.pendingCandidates, candidate)
+		peer = nil
 	}
 	b.mu.Unlock()
 	if peer != nil {
 		_ = peer.AddICECandidate(candidate)
 	}
+}
+
+// takePendingCandidates marks the offer applied and hands back what waited.
+func (b *talkBridge) takePendingCandidates() []webrtc.ICECandidateInit {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.remoteDescribed = true
+	pending := b.pendingCandidates
+	b.pendingCandidates = nil
+	return pending
 }
 
 func (b *talkBridge) close() {
